@@ -5,6 +5,7 @@ import type {
   LevelDeltasData,
   Result,
   SetDeltasData,
+  TagDelta,
   TagLevelDeltasData,
 } from "./types.js";
 
@@ -55,22 +56,39 @@ function isLevelDeltasData(v: unknown): v is LevelDeltasData {
   );
 }
 
-function isTagLevelDeltasData(v: unknown): v is TagLevelDeltasData {
-  if (!isRecord(v)) return false;
-  if (typeof v.handle !== "string" || !isNum(v.level)) return false;
-  if (!Array.isArray(v.tagDeltas)) return false;
-  return v.tagDeltas.every((t: unknown) => {
-    if (!isRecord(t) || !isRecord(t.delta)) return false;
-    return (
-      typeof t.key === "string" &&
-      isNum(t.solvedCount) &&
-      isNum(t.currentRating) &&
-      isNum(t.predictedRating) &&
-      isNum(t.delta.rating) &&
-      isNum(t.delta.problemSum) &&
-      isNum(t.delta.solvedBonus)
-    );
-  });
+/**
+ * 서버 응답을 TagLevelDeltasData로 정규화. 핵심 값(key/solvedCount/currentRating/predictedRating/delta.rating)만
+ * 필수로 보고, 부가 값(problemSum, solvedBonus)이 빠지거나 바뀌어도 통째로 실패하지 않게 0으로 채움.
+ */
+function parseTagLevelDeltasData(v: unknown): TagLevelDeltasData | null {
+  if (!isRecord(v) || typeof v.handle !== "string" || !isNum(v.level)) return null;
+  if (!Array.isArray(v.tagDeltas)) return null;
+
+  const tagDeltas: TagDelta[] = [];
+  for (const t of v.tagDeltas as unknown[]) {
+    if (!isRecord(t) || !isRecord(t.delta)) return null;
+    if (
+      typeof t.key !== "string" ||
+      !isNum(t.solvedCount) ||
+      !isNum(t.currentRating) ||
+      !isNum(t.predictedRating) ||
+      !isNum(t.delta.rating)
+    ) {
+      return null;
+    }
+    tagDeltas.push({
+      key: t.key,
+      solvedCount: t.solvedCount,
+      currentRating: t.currentRating,
+      predictedRating: t.predictedRating,
+      delta: {
+        rating: t.delta.rating,
+        problemSum: isNum(t.delta.problemSum) ? t.delta.problemSum : 0,
+        solvedBonus: isNum(t.delta.solvedBonus) ? t.delta.solvedBonus : 0,
+      },
+    });
+  }
+  return { handle: v.handle, level: v.level, tagDeltas };
 }
 
 /** 2xx면 파싱된 JSON 본문을, 아니면 실패 Result를 돌려줌. */
@@ -147,8 +165,11 @@ export async function fetchTagLevelDeltas(
   );
   if (!r.ok) return r;
 
-  const data = unwrapData(r.data);
-  if (!isTagLevelDeltasData(data)) return fail("BAD_RESPONSE", "Invalid data format.");
+  const data = parseTagLevelDeltasData(unwrapData(r.data));
+  if (!data) {
+    console.debug("[MoreInfo] tag-level-deltas: unexpected response shape", r.data);
+    return fail("BAD_RESPONSE", "Invalid data format.");
+  }
   return { ok: true, data };
 }
 

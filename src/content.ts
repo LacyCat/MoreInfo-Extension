@@ -247,13 +247,59 @@ type SetDeltasResult =
       : null;
   }
 
+  // BOJ 영문 표기 (사이트 언어를 English로 쓰는 경우)
+  const BOJ_TAG_EN_ALIASES: Array<[string, string]> = [
+    ["mathematics", "math"],
+    ["implementation", "impl"],
+    ["dynamicprogramming", "dp"],
+    ["greedyalgorithms", "greedy"],
+    ["greedy", "greedy"],
+    ["string", "string"],
+    ["strings", "string"],
+    ["graphtheory", "graph"],
+    ["geometry", "geom"],
+    ["datastructures", "ds"],
+  ];
+  const TAG_KEY_BY_ANY = new Map<string, string>([
+    ...TAG_KEY_BY_SQUASHED,
+    ...BOJ_TAG_EN_ALIASES,
+  ]);
+  const normTag = (s: string): string => s.replace(/^#/, "").replace(/[\s\-_]+/g, "").toLowerCase();
+
+  /**
+   * 문제 페이지의 "알고리즘 분류"에서 서버가 아는 태그 키만 읽음.
+   * 태그 DOM이 늦게 생기거나 표기가 바뀌어도 되도록 호버할 때마다 다시 읽고,
+   * 링크로 못 찾으면 섹션 안 말단 요소의 글자로 보충함.
+   */
   function readTagKeys(): string[] {
     const keys = new Set<string>();
-    for (const a of Array.from(document.querySelectorAll<HTMLAnchorElement>(PROBLEM_TAG_SELECTOR))) {
-      const key = TAG_KEY_BY_SQUASHED.get(squash(a.textContent ?? ""));
+    const section = document.querySelector<HTMLElement>("#problem_tags");
+    const scope: ParentNode = section ?? document;
+
+    for (const a of Array.from(scope.querySelectorAll<HTMLAnchorElement>('a[href*="/problem/tag/"]'))) {
+      const key = TAG_KEY_BY_ANY.get(normTag(a.textContent ?? ""));
       if (key) keys.add(key);
     }
+    if (keys.size === 0 && section) {
+      for (const el of Array.from(section.querySelectorAll<HTMLElement>("*"))) {
+        if (el.children.length > 0) continue;
+        const text = el.textContent?.trim() ?? "";
+        if (text.length === 0 || text.length > 40) continue;
+        const key = TAG_KEY_BY_ANY.get(normTag(text));
+        if (key) keys.add(key);
+      }
+    }
     return Array.from(keys).sort();
+  }
+
+  async function loadBojTags(
+    handle: string,
+    problemId: number,
+    level: number
+  ): Promise<TagDeltasResult> {
+    const tags = readTagKeys(); // 호버 시점에 읽음 (처음 로드 때 태그가 없었어도 동작)
+    if (tags.length === 0) return { ok: false, code: "NO_TAGS", message: "no supported tags" };
+    return requestTagDeltas(handle, problemId, level, tags);
   }
 
   /* ---------------- 백그라운드 통신 ---------------- */
@@ -296,7 +342,7 @@ type SetDeltasResult =
       case "NO_TAGS":
         return "태그별 변화량을 계산할 수 있는 태그가 없어요.";
       default:
-        return "불러오지 못했어요. 다시 호버하면 재시도해요.";
+        return `불러오지 못했어요 (${code}). 다시 호버하면 재시도해요.`;
     }
   }
 
@@ -784,14 +830,13 @@ type SetDeltasResult =
 
     // 정보를 못 읽어도 박스는 붙여서, 이유를 화면에 보여줌 (조용히 실패하지 않게)
     const problemId = problemIdFromPage();
-    const tags = readTagKeys();
     let load: TagBoxSource["load"] = null;
     let emptyMessage = "태그별 변화량을 계산할 수 있는 태그가 없어요.";
     if (level === null || problemId === null) {
       console.debug("[BOJ Rating Preview]", "problem info not found", { level, problemId });
       emptyMessage = "문제 정보를 읽지 못했어요.";
-    } else if (tags.length > 0) {
-      load = () => requestTagDeltas(handle, problemId, level, tags);
+    } else {
+      load = () => loadBojTags(handle, problemId, level);
     }
     attachTagBox(badge, "left", { initial: null, load, emptyMessage });
   }
@@ -814,12 +859,12 @@ type SetDeltasResult =
   }
 
   // 총 레이팅을 못 받았을 때 조용히 사라지지 않도록, 회색 "?" 배지로 이유를 보여줌
-  function showWorkbookError(heading: HTMLElement, code: string): void {
+  function showWorkbookError(heading: HTMLElement, code: string, what = "문제집"): void {
     if (heading.querySelector(`.${BADGE_CLASS}`)) return;
     const el = document.createElement("span");
     el.className = BADGE_CLASS;
     el.textContent = "?";
-    el.title = `문제집 총 상승 레이팅을 불러오지 못했어요 (${code})`;
+    el.title = `${what} 총 상승 레이팅을 불러오지 못했어요 (${code})`;
     el.style.cssText =
       "margin-left:0.6em;font-size:0.5em;vertical-align:middle;display:inline-block;font-weight:bold;color:#a0aec0;cursor:help;";
     heading.append(el);
@@ -852,6 +897,142 @@ type SetDeltasResult =
       `안 푼 ${total}문제를 모두 풀면 예상 레이팅 +${delta}` +
       (change ? `, 티어 ${change.before} -> ${change.after}` : "");
     heading.append(badge);
+  }
+
+  /* ---------------- 단계별로 풀어보기 (/step): 단계 총 상승 레이팅 ---------------- */
+  // 단계 안(/step/N)에 들어가면 안 푼 문제의 총 상승분을 계산해 캐시에 저장하고,
+  // 단계 목록(/step)에서는 캐시된 값을 단계 이름 옆에 보여줌. 단계에 다시 들어가면 새로 계산해 덮어씀.
+
+  const STEP_DETAIL_PATH_RE = /^\/step\/(\d+)\/?$/;
+  const STEP_LIST_PATH_RE = /^\/step\/?$/;
+  const STEP_TITLE_SELECTOR = ".breadcrumbs h1";
+  const STEP_LIST_ROW_SELECTOR = ".container.content table tbody tr";
+  const STEP_CACHE_PREFIX = "stepTotalCache:";
+
+  interface StepTotalEntry {
+    delta: number; // 안 푼 문제를 전부 풀었을 때의 예상 상승분
+    rating: number; // 계산 당시 레이팅 (티어 변화 표시용)
+    unsolved: number; // 계산에 쓴 안 푼 문제 수
+    solved: number; // 그때 푼 문제 수 (목록의 "내가 맞은 문제"와 비교해 오래된 값을 알아냄)
+    savedAt: number;
+  }
+  type StepTotalCache = Record<string, StepTotalEntry>;
+
+  const stepCacheKey = (handle: string): string => `${STEP_CACHE_PREFIX}${handle.toLowerCase()}`;
+
+  async function readStepCache(handle: string): Promise<StepTotalCache> {
+    const key = stepCacheKey(handle);
+    try {
+      const stored = await chrome.storage.local.get(key);
+      return (stored[key] as StepTotalCache | undefined) ?? {};
+    } catch {
+      return {};
+    }
+  }
+
+  async function saveStepEntry(handle: string, stepId: string, entry: StepTotalEntry): Promise<void> {
+    try {
+      const cache = await readStepCache(handle);
+      cache[stepId] = entry;
+      await chrome.storage.local.set({ [stepCacheKey(handle)]: cache });
+    } catch {
+      // 저장에 실패해도 화면 표시는 그대로 → 다음에 다시 저장됨
+    }
+  }
+
+  function makeStepTotalBadge(entry: StepTotalEntry, layout: BadgeLayout): HTMLSpanElement {
+    const before = tierLabel(entry.rating);
+    const after = tierLabel(entry.rating + entry.delta);
+    const change = after !== before ? { before, after } : null;
+    const badge = makeBadge({ delta: entry.delta, color: colorForLabel(after) ?? "#718096", change }, layout);
+    badge.title =
+      `안 푼 ${entry.unsolved}문제를 모두 풀면 예상 레이팅 +${entry.delta}` +
+      (change ? `, 티어 ${change.before} -> ${change.after}` : "");
+    return badge;
+  }
+
+  function countSolvedRows(table: HTMLTableElement): number {
+    return Array.from(table.querySelectorAll<HTMLTableRowElement>("tbody tr")).filter(
+      (row) => row.querySelector(SOLVED_LABEL_SELECTOR) !== null
+    ).length;
+  }
+
+  /** /step/N: 제목 옆에 총 상승 레이팅을 띄우고 캐시를 갱신 */
+  async function applyStepTotal(table: HTMLTableElement, handle: string, stepId: string): Promise<void> {
+    const heading = document.querySelector<HTMLElement>(STEP_TITLE_SELECTOR);
+    if (!heading) return;
+
+    const show = (entry: StepTotalEntry): void => {
+      heading.querySelector(`.${BADGE_CLASS}`)?.remove();
+      if (entry.unsolved > 0) heading.append(makeStepTotalBadge(entry, "title"));
+    };
+
+    // 이전에 저장된 값을 먼저 보여주고, 새로 계산되면 교체
+    const cached = (await readStepCache(handle))[stepId];
+    if (cached) show(cached);
+
+    const { counts, total } = countUnsolvedByLevel(table);
+    const solved = countSolvedRows(table);
+
+    if (total === 0) {
+      // 다 풀었거나 난이도 정보가 없음 → 0으로 갱신해 목록에서도 표시가 사라지게 함
+      const entry: StepTotalEntry = {
+        delta: 0,
+        rating: cached?.rating ?? 0,
+        unsolved: 0,
+        solved,
+        savedAt: Date.now(),
+      };
+      heading.querySelector(`.${BADGE_CLASS}`)?.remove();
+      await saveStepEntry(handle, stepId, entry);
+      return;
+    }
+
+    const res = await send<SetDeltasResult>({ type: "GET_SET_DELTAS", handle, sets: [counts] });
+    if (!res || !res.ok) {
+      const code = res && !res.ok ? res.code : "NO_RESPONSE";
+      console.debug("[BOJ Rating Preview]", "step set-deltas failed:", code);
+      if (!cached) showWorkbookError(heading, code, "단계");
+      return;
+    }
+    const delta = res.data.deltas[0];
+    if (delta === undefined) return;
+
+    const entry: StepTotalEntry = {
+      delta,
+      rating: res.data.current.rating,
+      unsolved: total,
+      solved,
+      savedAt: Date.now(),
+    };
+    show(entry);
+    await saveStepEntry(handle, stepId, entry);
+  }
+
+  /** /step: 들어가 본 적 있는 단계 옆에 캐시된 총 상승 레이팅을 띄움 */
+  async function applyToStepList(handle: string): Promise<void> {
+    const cache = await readStepCache(handle);
+    for (const row of Array.from(document.querySelectorAll<HTMLTableRowElement>(STEP_LIST_ROW_SELECTOR))) {
+      const a = row.querySelector<HTMLAnchorElement>('a[href*="/step/"]');
+      const m = a ? STEP_DETAIL_PATH_RE.exec(a.pathname) : null;
+      const cell = a?.closest("td");
+      if (!m || m[1] === undefined || !cell || cell.querySelector(`.${BADGE_CLASS}`)) continue;
+
+      const entry = cache[m[1]];
+      if (!entry || entry.unsolved <= 0) continue;
+
+      // 목록의 "총 문제 / 내가 맞은 문제"로 완료 여부와 캐시가 오래됐는지 확인
+      const totalProblems = Number(row.cells[4]?.textContent?.trim());
+      const solvedNow = Number(row.cells[5]?.textContent?.trim());
+      if (Number.isInteger(totalProblems) && Number.isInteger(solvedNow) && solvedNow >= totalProblems) continue;
+
+      const badge = makeStepTotalBadge(entry, "list");
+      if (Number.isInteger(solvedNow) && solvedNow !== entry.solved) {
+        badge.style.opacity = "0.5";
+        badge.title += " (마지막으로 들어간 뒤 푼 문제가 달라요. 단계에 들어가면 갱신돼요)";
+      }
+      cell.prepend(badge);
+    }
   }
 
   /* ---------------- 업데이트 안내 팝업 ---------------- */
@@ -1434,7 +1615,9 @@ type SetDeltasResult =
       workbook: isWorkbook,
       lucky,
     });
-    if (!table && !titleEl) return;
+    const isStepList = STEP_LIST_PATH_RE.test(location.pathname);
+    const stepDetail = STEP_DETAIL_PATH_RE.exec(location.pathname);
+    if (!table && !titleEl && !isStepList) return;
 
     // 로그인 여부/서버 응답과 상관없이 확인 (서버가 바뀌어 아래 요청이 실패해도 안내가 떠야 함)
     void checkUpdateNotice();
@@ -1445,8 +1628,16 @@ type SetDeltasResult =
       return;
     }
 
+    // 단계 목록: 서버 요청 없이 캐시된 값만 표시
+    if (isStepList) {
+      await applyToStepList(handle);
+      return;
+    }
+
     // 문제집이면 제목 옆에 총 상승 레이팅도 표시 (표 처리와 별개로 병렬 요청)
     if (table && isWorkbook) void applyWorkbookTotal(table, handle);
+    // 단계 안이면 총 상승 레이팅을 표시하고 캐시에 저장 (표 처리와 별개로 병렬 요청)
+    else if (table && stepDetail && stepDetail[1] !== undefined) void applyStepTotal(table, handle, stepDetail[1]);
 
     const [res, cachedRes] = await Promise.all([
       send<DeltasResult>({ type: "GET_LEVEL_DELTAS", handle }),
