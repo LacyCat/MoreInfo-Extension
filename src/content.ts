@@ -89,9 +89,9 @@ type SetDeltasResult =
     ["수학", "math"],
     ["구현", "impl"],
     ["다이나믹 프로그래밍", "dp"],
-    ["그리디 알고리즘", "greedy"],
+    ["그리디", "greedy"],
     ["문자열", "string"],
-    ["그래프 이론", "graph"],
+    ["그래프", "graph"],
     ["기하학", "geom"],
     ["자료 구조", "ds"],
   ]);
