@@ -1,3 +1,4 @@
+# 안내: 이 확장은 공식이 아닙니다!
 # MoreInfo - 더 많은 정보, 더 나은 OJ
 MoreInfo는 솔브닥(solved.ac)의 최신 v4 API를 사용해 더 많은 정보를 보여줍니다. \
 현재는 BOJ및 DOJ, Jungol에 지원 중입니다.
