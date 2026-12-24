@@ -450,7 +450,13 @@ type ProblemInfoResult =
 
   /* ---------------- 예측 / 배지 ---------------- */
 
+  const ZERO_COLOR = "#000"; // +0이거나 레이팅에 반영되지 않는 문제
+  // 어두운 테마에서도 검정 글자가 보이게 하는 흰 테두리 (밝은 배경에서는 보이지 않음)
+  const ZERO_OUTLINE = "0 0 1px #fff, 1px 0 1px #fff, -1px 0 1px #fff, 0 1px 1px #fff, 0 -1px 1px #fff";
+  const UNRATED: Prediction = { delta: 0, color: ZERO_COLOR, change: null, unrated: true };
+
   interface Prediction {
+    unrated?: boolean; // 문제 정보의 rated가 false
     delta: number;
     color: string;
     change: { before: string; after: string } | null;
@@ -470,6 +476,14 @@ type ProblemInfoResult =
     return { delta, color, change: after !== before ? { before, after } : null };
   }
 
+  /** 문제 페이지용: 레이팅에 반영되지 않는 문제면 난이도와 상관없이 +0 */
+  const predictProblem = (
+    level: number | null,
+    info: ProblemInfo | null,
+    deltas: number[],
+    rating: number
+  ): Prediction | null => (info && !info.rated ? UNRATED : predict(level, deltas, rating));
+
   type BadgeLayout = "list" | "title" | "inline";
 
   /* 무지개 효과: <style> 없이 인라인 스타일 + Web Animations로 구현 (그라데이션 글자가 흐르고, 글로우 색이 한 바퀴 돎) */
@@ -484,17 +498,21 @@ type ProblemInfoResult =
     "#ff3b3b", // 처음 색으로 돌아와야 끊김 없이 이어짐
   ];
   const RAINBOW_PERIOD_MS = 3000;
+  // solved.ac 마스터 아이콘(t31.svg)의 그라데이션 색
+  const MASTER_LOOP = ["#c100e9", "#8c91ff", "#c100e9"];
 
-  function applyRainbow(el: HTMLElement): void {
+  /** 글자에 그라데이션을 입힘. effects면 글로우와 움직임도 넣음 */
+  function applyGradient(el: HTMLElement, colors: string[], effects: boolean): void {
     css(el, {
-      backgroundImage: `linear-gradient(90deg, ${RAINBOW_LOOP.join(", ")})`,
-      backgroundSize: "200% 100%",
+      backgroundImage: `linear-gradient(90deg, ${colors.join(", ")})`,
+      backgroundSize: effects ? "200% 100%" : "100% 100%",
       backgroundClip: "text",
       color: "transparent",
     });
     el.style.setProperty("-webkit-background-clip", "text");
     el.style.setProperty("-webkit-text-fill-color", "transparent");
-    el.style.filter = `drop-shadow(0 0 3px ${RAINBOW_LOOP[0]}) drop-shadow(0 0 7px ${RAINBOW_LOOP[0]})`;
+    if (!effects) return;
+    el.style.filter = `drop-shadow(0 0 3px ${colors[0]}) drop-shadow(0 0 7px ${colors[0]})`;
 
     // 애니메이션을 껐거나 시스템이 움직임 줄이기 설정이면 정지 상태로
     if (!settings.animation || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -504,16 +522,18 @@ type ProblemInfoResult =
       { duration: RAINBOW_PERIOD_MS, iterations: Infinity, easing: "linear" }
     );
     el.animate(
-      RAINBOW_LOOP.map((c) => ({ filter: `drop-shadow(0 0 3px ${c}) drop-shadow(0 0 7px ${c})` })),
+      colors.map((c) => ({ filter: `drop-shadow(0 0 3px ${c}) drop-shadow(0 0 7px ${c})` })),
       { duration: RAINBOW_PERIOD_MS, iterations: Infinity, easing: "linear" }
     );
   }
 
-  /** 마스터(M)에 도달하는 배지(예: R1 -> M)는 항상 무지개 */
+  /** 마스터(M)에 도달하는 배지(예: R1 -> M)는 마스터 아이콘 색 */
   const reachesMaster = (p: Prediction): boolean => p.change !== null && p.change.after === "M";
 
   function makeBadge(p: Prediction, layout: BadgeLayout, forceRainbow = false): HTMLSpanElement {
-    const rainbow = settings.rainbow && (forceRainbow || reachesMaster(p));
+    const rainbow = settings.rainbow && forceRainbow;
+    const master = !rainbow && reachesMaster(p);
+    const zero = p.delta === 0;
     const el = document.createElement("span");
     el.className = BADGE_CLASS;
     // position:relative — 호버 박스를 배지 기준으로 띄우기 위함
@@ -523,7 +543,7 @@ type ProblemInfoResult =
         : layout === "inline"
           ? "margin-left:10px;font-size:14px;display:inline-flex;align-items:center;vertical-align:middle;position:relative;"
           : "margin-left:0.6em;font-size:0.5em;vertical-align:middle;display:inline-block;position:relative;";
-    el.style.cssText = `${layoutStyle}font-weight:bold;white-space:nowrap;color:${p.color};`;
+    el.style.cssText = `${layoutStyle}font-weight:bold;white-space:nowrap;color:${zero ? ZERO_COLOR : p.color};`;
 
     // 텍스트 전용 래퍼: 무지개(투명 글자 + 글로우)는 여기에만 걸고,
     // 호버 박스는 el 의 자식(label 의 형제)으로 붙어서 영향을 안 받게 함
@@ -532,7 +552,7 @@ type ProblemInfoResult =
     const tierSpan = (name: string): HTMLSpanElement => {
       const s = document.createElement("span");
       s.textContent = name;
-      const c = rainbow ? null : colorForLabel(name); // 무지개일 땐 부모의 그라데이션을 그대로 씀
+      const c = rainbow || master ? null : colorForLabel(name); // 그라데이션일 땐 부모의 그라데이션을 그대로 씀
       if (c !== null) s.style.color = c;
       return s;
     };
@@ -542,10 +562,14 @@ type ProblemInfoResult =
       label.append(" (", tierSpan(p.change.before), " -> ", tierSpan(p.change.after), ")");
       el.title = `이 문제를 풀면 예상 레이팅 +${p.delta}, 티어 ${p.change.before} -> ${p.change.after}`;
     } else {
-      el.title = `이 문제를 풀면 예상 레이팅 +${p.delta}`;
+      el.title = p.unrated
+        ? "레이팅에 반영되지 않는 문제예요."
+        : `이 문제를 풀면 예상 레이팅 +${p.delta}`;
     }
 
-    if (rainbow) applyRainbow(label);
+    if (rainbow) applyGradient(label, RAINBOW_LOOP, true);
+    else if (master) applyGradient(label, MASTER_LOOP, settings.rainbow);
+    else if (zero) label.style.textShadow = ZERO_OUTLINE;
     el.append(label);
     return el;
   }
@@ -957,7 +981,7 @@ type ProblemInfoResult =
       levelFromImg(document.querySelector<HTMLImageElement>(PROBLEM_MENU_IMG_SELECTOR)),
       info
     );
-    const p = predict(level, deltas, rating);
+    const p = predictProblem(level, info, deltas, rating);
     if (!p) return;
 
     const badge = makeBadge(p, "title");
@@ -966,7 +990,9 @@ type ProblemInfoResult =
     // 정보를 못 읽어도 박스는 붙여서, 이유를 화면에 보여줌 (조용히 실패하지 않게)
     let load: TagBoxSource["load"] = null;
     let emptyMessage = "태그별 변화량을 계산할 수 있는 태그가 없어요.";
-    if (level === null || problemId === null) {
+    if (p.unrated) {
+      emptyMessage = errorText("NOT_RATED");
+    } else if (level === null || problemId === null) {
       console.debug("[BOJ Rating Preview]", "problem info not found", { level, problemId });
       emptyMessage = "문제 정보를 읽지 못했어요.";
     } else {
@@ -1532,7 +1558,7 @@ type ProblemInfoResult =
 
     // 사용자가 "난이도 보기"를 누르기 전에는 level이 null → 아무것도 붙이지 않음 (+N이 난이도를 알려주므로)
     const level = effectiveLevel(readDojLevel(wrap, false), info);
-    const p = level !== null ? predict(level, state.deltas, state.rating) : null;
+    const p = predictProblem(level, info, state.deltas, state.rating);
     const key = p ? `${problemId}:${level}:${state.rating}` : null;
 
     const existing = Array.from(parent.children).find(
@@ -1540,16 +1566,16 @@ type ProblemInfoResult =
     );
     if (existing && existing.getAttribute(SPA_KEY_ATTR) === key) return;
     existing?.remove();
-    if (!p || key === null || level === null) return;
+    if (!p || key === null) return;
 
     const badge = makeBadge(p, "inline");
     badge.setAttribute(SPA_KEY_ATTR, key);
     wrap.after(badge); // 난이도 오른쪽
     attachTagBox(badge, "left", {
       initial: null,
-      load: () => loadDojTags(handle, problemId, level, info),
+      load: level !== null ? () => loadDojTags(handle, problemId, level, info) : null,
       floating: true,
-      emptyMessage: "",
+      emptyMessage: errorText("NOT_RATED"),
     });
   }
 
@@ -1741,13 +1767,13 @@ type ProblemInfoResult =
       levelFromImg(head.querySelector<HTMLImageElement>(JUNGOL_TIER_IMG_SELECTOR)),
       info
     );
-    const p = level !== null ? predict(level, state.deltas, state.rating) : null;
+    const p = predictProblem(level, info, state.deltas, state.rating);
     const key = p ? `${problemId}:${level}:${state.rating}` : null;
 
     const existing = head.querySelector<HTMLElement>(`.${BADGE_CLASS}`);
     if (existing && existing.getAttribute(SPA_KEY_ATTR) === key) return;
     existing?.remove();
-    if (!p || key === null || level === null) return;
+    if (!p || key === null) return;
 
     const badge = makeBadge(p, "inline");
     badge.setAttribute(SPA_KEY_ATTR, key);
