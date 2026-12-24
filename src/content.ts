@@ -167,6 +167,7 @@ type ProblemInfoResult =
   const ICON_STROKE_WIDTH = 2; // stroke 모드일 때 선 굵기 (viewBox 24 기준)
   const ICON_SLOT_PX = 28; // 아이콘 칸
   const ICON_SVG_PX = 20; // 칸 안의 실제 SVG 크기
+  const ICON_SLOT_BG = "#f8f9fb";
 
   const HOVER_DELAY_MS = 200; // 스치듯 지나갈 때 요청이 나가지 않게 하는 지연
 
@@ -352,18 +353,32 @@ type ProblemInfoResult =
     }
   }
 
+  const PROBLEM_INFO_WAIT_MS = 5000;
+
+  /** 새 문제 정보 경로. 응답이 늦으면 기다리지 않고 실패로 처리함 (배지까지 안 뜨는 일이 없게) */
+  async function fetchProblemInfo(problemId: number): Promise<ProblemInfoResult> {
+    const timeout = new Promise<undefined>((resolve) =>
+      setTimeout(() => resolve(undefined), PROBLEM_INFO_WAIT_MS)
+    );
+    const res = await Promise.race([
+      send<ProblemInfoResult>({ type: "GET_PROBLEM_INFO", oj: OJ, problemId }),
+      timeout,
+    ]);
+    return res ?? { ok: false, code: "NETWORK_ERROR", message: "no response" };
+  }
+
   let problemInfoCache: { problemId: number; value: Promise<ProblemInfo | null> } | null = null;
 
   /**
    * 새 문제 정보 경로로 난이도/태그/레이팅 반영 여부를 받음.
-   * 절약 모드거나 실패하면 null → 페이지에서 읽은 값으로 계산함. 문제 페이지에서만 부를 것 (목록은 한도를 빨리 씀)
+   * 절약 모드거나 실패하면 null → 페이지에서 읽은 값으로 계산함. 문제 페이지용 (목록은 loadListTags로 호버할 때만)
    */
   function getProblemInfo(problemId: number): Promise<ProblemInfo | null> {
     if (settings.saver) return Promise.resolve(null);
     if (problemInfoCache?.problemId === problemId) return problemInfoCache.value;
-    const value = send<ProblemInfoResult>({ type: "GET_PROBLEM_INFO", oj: OJ, problemId }).then((res) => {
-      if (res && res.ok) return res.data;
-      console.debug("[BOJ Rating Preview]", "problem info failed:", res ? res.code : "no response");
+    const value = fetchProblemInfo(problemId).then((res) => {
+      if (res.ok) return res.data;
+      console.debug("[BOJ Rating Preview]", "problem info failed:", res.code);
       return null;
     });
     problemInfoCache = { problemId, value };
@@ -399,6 +414,19 @@ type ProblemInfoResult =
     return res ?? { ok: false, code: "NETWORK_ERROR", message: "no response" };
   }
 
+  /** 목록의 배지용: 호버한 문제 하나만 문제 정보를 받아 태그별 변화를 계산. 절약 모드에서는 쓰지 않음 */
+  function loadListTags(handle: string, problemId: number | null): TagBoxSource["load"] {
+    if (settings.saver || problemId === null) return null;
+    return async () => {
+      const info = await fetchProblemInfo(problemId);
+      if (!info.ok) return info;
+      if (!info.data.rated) return { ok: false, code: "NOT_RATED", message: "not rated" };
+      const tags = infoTagKeys(info.data);
+      if (tags.length === 0) return { ok: false, code: "NO_TAGS", message: "no supported tags" };
+      return requestTagDeltas(handle, problemId, info.data.level, tags);
+    };
+  }
+
   function errorText(code: string): string {
     switch (code) {
       case "RATE_LIMITED":
@@ -409,6 +437,10 @@ type ProblemInfoResult =
         return "서버에 연결하지 못했어요.";
       case "TAGS_HIDDEN":
         return "문제의 '태그 보기'를 먼저 눌러 주세요. 태그를 펼치면 태그별 변화량을 볼 수 있어요.";
+      case "PROBLEM_NOT_FOUND":
+        return "솔브닥에 없는 문제예요.";
+      case "NOT_RATED":
+        return "레이팅에 반영되지 않는 문제예요.";
       case "NO_TAGS":
         return "태그별 변화량을 계산할 수 있는 태그가 없어요.";
       default:
@@ -614,9 +646,9 @@ type ProblemInfoResult =
       width: `${ICON_SLOT_PX}px`,
       height: `${ICON_SLOT_PX}px`,
       borderRadius: "6px",
-      background: "#f2f4f7",
       color: "#4a5568",
     });
+    slot.style.setProperty("background", ICON_SLOT_BG, "important"); // 사이트 CSS가 덮어쓰지 못하게
 
     const SVG_NS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -624,6 +656,7 @@ type ProblemInfoResult =
     svg.setAttribute("width", String(ICON_SVG_PX));
     svg.setAttribute("height", String(ICON_SVG_PX));
     svg.setAttribute("aria-hidden", "true");
+    svg.style.setProperty("background", "none", "important");
 
     const def = TAG_ICON_PATHS[key] ?? "";
     const isObj = typeof def === "object" && !Array.isArray(def);
@@ -876,7 +909,8 @@ type ProblemInfoResult =
     deltas: number[],
     rating: number,
     cached: CachedTagMap,
-    lucky: boolean
+    lucky: boolean,
+    handle: string
   ): void {
     for (const row of Array.from(table.querySelectorAll<HTMLTableRowElement>("tbody tr"))) {
       // 열 순서는 페이지마다 다름(문제 목록: 2번째, 단계별 문제: 3번째) → 티어 아이콘이 든 칸을 제목 칸으로 사용.
@@ -893,13 +927,13 @@ type ProblemInfoResult =
       const badge = makeBadge(p, "list", lucky);
       placeInBojCell(cell, badge);
 
-      // 목록에는 태그 정보가 없으므로, 문제 페이지에서 이미 캐시된 (난이도가 같은) 것만 표시하고, 없으면 안내 문구만 띄움
+      // 목록에는 태그 정보가 없으므로 캐시된 (난이도가 같은) 것을 쓰고, 없으면 호버할 때 받아옴 (절약 모드면 안내 문구만)
       const id = problemIdFromRow(row);
       const entry = id !== null ? cached[String(id)] : undefined;
       const hit = entry && entry.level === level ? entry.data : null;
       attachTagBox(badge, "right", {
         initial: hit,
-        load: null,
+        load: loadListTags(handle, id),
         floating: true, // 좁은 화면의 .table-responsive(overflow)에 잘리지 않게
         emptyMessage:
           "이 문제의 태그 정보가 아직 없어요. 문제 페이지에서 배지에 호버하면 여기에도 표시돼요.",
@@ -1437,18 +1471,18 @@ type ProblemInfoResult =
   }
 
   // 목록에서 보여줄 "문제 페이지에서 이미 계산한 태그별 값" (경로가 바뀔 때마다 새로 읽음)
-  let dojTagCache: { path: string; value: Promise<CachedTagMap> } | null = null;
+  let spaTagCache: { path: string; value: Promise<CachedTagMap> } | null = null;
 
-  function getDojTagCache(handle: string, path: string): Promise<CachedTagMap> {
-    if (dojTagCache && dojTagCache.path === path) return dojTagCache.value;
-    const value = send<CachedTagResult>({ type: "GET_CACHED_TAG_DELTAS", oj: "doj", handle }).then(
+  function getSpaTagCache(handle: string, path: string): Promise<CachedTagMap> {
+    if (spaTagCache && spaTagCache.path === path) return spaTagCache.value;
+    const value = send<CachedTagResult>({ type: "GET_CACHED_TAG_DELTAS", oj: OJ, handle }).then(
       (res) => (res && res.ok ? res.data : {})
     );
-    dojTagCache = { path, value };
+    spaTagCache = { path, value };
     return value;
   }
 
-  function applyToDojTable(state: SpaState, cached: CachedTagMap): void {
+  function applyToDojTable(state: SpaState, cached: CachedTagMap, handle: string): void {
     const table = document.querySelector<HTMLTableElement>(DOJ_LIST_TABLE_SELECTOR);
     if (!table) return;
 
@@ -1478,7 +1512,7 @@ type ProblemInfoResult =
       const entry = cached[String(id)];
       attachTagBox(badge, "right", {
         initial: entry && entry.level === level ? entry.data : null,
-        load: null,
+        load: loadListTags(handle, id),
         floating: true,
         emptyMessage:
           "이 문제의 태그 정보가 아직 없어요. 문제 페이지에서 태그를 펼치고 배지에 호버하면 여기에도 표시돼요.",
@@ -1541,9 +1575,9 @@ type ProblemInfoResult =
     if (!state || location.pathname !== path) return;
 
     if (isList) {
-      const cached = await getDojTagCache(handle, path);
+      const cached = await getSpaTagCache(handle, path);
       if (location.pathname !== path) return; // 기다리는 사이 다른 페이지로 이동함
-      applyToDojTable(state, cached);
+      applyToDojTable(state, cached, handle);
     } else if (m && m[1] !== undefined) {
       const problemId = Number(m[1]);
       const info = await getProblemInfo(problemId);
@@ -1590,7 +1624,14 @@ type ProblemInfoResult =
         schedule();
         return;
       }
-    }).observe(document.body, { childList: true, subtree: true });
+    }).observe(document.body, {
+      childList: true,
+      subtree: true,
+      // DOJ의 "난이도 보기"처럼 요소는 그대로 두고 글자나 aria-label만 바뀌는 경우도 감지
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["aria-label"],
+    });
 
     schedule();
   }
@@ -1598,7 +1639,7 @@ type ProblemInfoResult =
   /* ---------------- JUNGOL (jungol.co.kr) ---------------- */
   // SvelteKit SPA. 클래스에 붙는 S-xxxx 해시는 빌드마다 바뀌므로 쓰지 않고, 의미가 있는 클래스/속성만 선택자로 씀.
   // 티어 이미지는 solved.ac와 같은 "<레벨>.svg" 형태라 BOJ와 똑같이 레벨을 읽음.
-  // 태그는 문제 정보 경로로만 알 수 있음 → 절약 모드거나 목록이면 호버 박스 없이 +N 배지만 붙임.
+  // 태그는 문제 정보 경로로만 알 수 있음 → 절약 모드에서는 캐시된 값이 없으면 안내 문구만 띄움.
 
   const JUNGOL_LIST_PATH_RE = /^\/problem\/?$/; // ?tag=... 같은 쿼리가 붙은 목록도 pathname은 같음
   const JUNGOL_PROBLEM_PATH_RE = /^\/problem\/(\d+)\/?$/;
@@ -1608,7 +1649,8 @@ type ProblemInfoResult =
   const JUNGOL_ID_LINK_SELECTOR = "a.num-cell";
   const JUNGOL_SOLVED_SELECTOR = ".pl-solve.ok"; // 맞힌 문제 표시 (aria-label="정답")
   const JUNGOL_TIER_IMG_SELECTOR = ".tier-image img";
-  const JUNGOL_PROBLEM_HEAD_SELECTOR = ".title-main h1 .head"; // 문제 페이지 제목줄: 티어 + 이름 + 제한
+  // 문제 페이지 제목줄: 티어 + 이름 (.head는 예전 구조)
+  const JUNGOL_PROBLEM_HEAD_SELECTOR = ".title-main h1 .headline, .title-main h1 .head";
   const JUNGOL_META_HANDLE_SELECTOR = 'meta[name="trinity-viewer-handle"]'; // 로그인한 사용자의 핸들
   const JUNGOL_MENU_HANDLE_SELECTOR = ".ident h2"; // 프로필 메뉴(열렸을 때)의 "@핸들"
   const JUNGOL_HANDLE_STORAGE_KEY = "jungolHandle";
@@ -1647,7 +1689,9 @@ type ProblemInfoResult =
     return m && m[1] !== undefined ? Number(m[1]) : null;
   }
 
-  function applyToJungolTable(state: SpaState): void {
+  const JUNGOL_SAVER_MESSAGE = "절약 모드에서는 정올의 태그 정보를 받지 않아요.";
+
+  function applyToJungolTable(state: SpaState, cached: CachedTagMap, handle: string): void {
     for (const row of Array.from(document.querySelectorAll<HTMLTableRowElement>(JUNGOL_ROW_SELECTOR))) {
       const cell = row.querySelector<HTMLElement>(JUNGOL_TITLE_CELL_SELECTOR);
       if (!cell) continue;
@@ -1665,9 +1709,21 @@ type ProblemInfoResult =
       existing?.remove();
       if (!p || key === null) continue;
 
-      const badge = makeBadge(p, "list");
+      const badge = makeBadge(p, "inline");
       badge.setAttribute(SPA_KEY_ATTR, key);
-      cell.prepend(badge);
+      // 칸 오른쪽 끝은 좁은 화면에서 즐겨찾기 버튼 자리라 제목 바로 뒤에 붙임
+      const title = cell.querySelector<HTMLElement>("a.pl-row-link .title");
+      if (title) title.after(badge);
+      else cell.append(badge);
+      css(badge, { flex: "none", zIndex: "1" }); // 줄 전체를 덮는 링크 영역보다 위 (호버가 되도록)
+
+      const entry = id !== null ? cached[String(id)] : undefined;
+      attachTagBox(badge, "left", {
+        initial: entry && entry.level === level ? entry.data : null,
+        load: loadListTags(handle, id),
+        floating: true,
+        emptyMessage: JUNGOL_SAVER_MESSAGE,
+      });
     }
   }
 
@@ -1697,13 +1753,11 @@ type ProblemInfoResult =
     badge.setAttribute(SPA_KEY_ATTR, key);
     name.after(badge); // 문제 이름 오른쪽
 
-    if (!info) return;
-    const tags = infoTagKeys(info);
     attachTagBox(badge, "left", {
       initial: null,
-      load: tags.length > 0 ? () => requestTagDeltas(handle, problemId, level, tags) : null,
+      load: loadListTags(handle, problemId), // 문제 정보는 background에 캐시돼 있어 다시 받지 않음
       floating: true,
-      emptyMessage: errorText("NO_TAGS"),
+      emptyMessage: JUNGOL_SAVER_MESSAGE,
     });
   }
 
@@ -1730,8 +1784,11 @@ type ProblemInfoResult =
     const state = await getSpaState(handle);
     if (!state || location.pathname !== path) return;
 
-    if (isList) applyToJungolTable(state);
-    else if (m && m[1] !== undefined) {
+    if (isList) {
+      const cached = await getSpaTagCache(handle, path);
+      if (location.pathname !== path) return;
+      applyToJungolTable(state, cached, handle);
+    } else if (m && m[1] !== undefined) {
       const problemId = Number(m[1]);
       const info = await getProblemInfo(problemId);
       if (location.pathname !== path) return;
@@ -1795,7 +1852,7 @@ type ProblemInfoResult =
     const rating = TEST_RATING_OVERRIDE ?? res.data.current.rating;
     const cached: CachedTagMap = cachedRes && cachedRes.ok ? cachedRes.data : {};
 
-    if (table) applyToTable(table, deltas, rating, cached, lucky);
+    if (table) applyToTable(table, deltas, rating, cached, lucky, handle);
     if (titleEl) applyToProblemPage(titleEl, deltas, rating, handle, problemId, info);
   }
 
