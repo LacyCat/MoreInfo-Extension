@@ -1,3 +1,6 @@
 node_modules
 dist
+dev-build
+docs
 *.zip
+api-1.json

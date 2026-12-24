@@ -1,42 +1,19 @@
+import { requestWithAuth } from "./auth.js";
+import { fail, isRecord, requestJson, unwrapData } from "./http.js";
 import { isTagKey } from "./types.js";
 import type {
-  ClientErrorCode,
   HealthData,
   LevelDeltasData,
+  Oj,
+  ProblemInfo,
   Result,
   SetDeltasData,
   TagDelta,
   TagLevelDeltasData,
 } from "./types.js";
 
-const BASE_URL = "https://moreinfo.lacycat.org";
-// 서버가 v2로 넘어가면 여기만 "v2"로 바꾸면 됨
-const API_VERSION = "v2";
-// set-deltas는 서버 스펙이 /v1/... 이라 API_VERSION과 따로 둠 (v2로 옮기면 이 값도 바꾸기)
-const SET_API_VERSION = "v1";
-// 서버의 Health 경로. API_VERSION을 v2로 바꿔도 서버가 /v1/health를 유지하는 동안은 그대로 둠
-const HEALTH_PATH = "/v1/health";
+const API_VERSION = "v3";
 export const HANDLE_RE = /^[A-Za-z0-9_]{1,30}$/;
-const SERVER_CODES: ClientErrorCode[] = [
-  "INVALID_REQUEST",
-  "USER_NOT_FOUND",
-  "RATE_LIMITED",
-  "UPSTREAM_ERROR",
-  "INTERNAL_ERROR",
-];
-
-function fail(
-  code: ClientErrorCode,
-  message: string,
-  retryAfterSeconds?: number
-): Result<never> {
-  return { ok: false, code, message, retryAfterSeconds };
-}
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null;
-}
-
 function isNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
@@ -91,54 +68,17 @@ function parseTagLevelDeltasData(v: unknown): TagLevelDeltasData | null {
   return { handle: v.handle, level: v.level, tagDeltas };
 }
 
-/** 2xx면 파싱된 JSON 본문을, 아니면 실패 Result를 돌려줌. */
-async function requestJson(path: string, init: RequestInit = {}): Promise<Result<unknown>> {
-  let res: Response;
-  try {
-    res = await fetch(`${BASE_URL}${path}`, {
-      ...init,
-      signal: AbortSignal.timeout(8000),
-    });
-  } catch {
-    return fail("NETWORK_ERROR", "Failed to reach server.");
-  }
-
-  if (res.status === 429) {
-    const retry = Number(res.headers.get("Retry-After"));
-    return fail("RATE_LIMITED", "Too many requests.", retry > 0 ? retry : undefined);
-  }
-
-  let body: unknown;
-  try {
-    body = await res.json();
-  } catch {
-    return fail("BAD_RESPONSE", `Unexpected response (${res.status}).`);
-  }
-
-  if (!res.ok) {
-    const code = (body as { error?: { code?: unknown } } | null)?.error?.code;
-    const known = SERVER_CODES.find((c) => c === code);
-    return fail(known ?? "UPSTREAM_ERROR", `Server returned ${res.status}.`);
-  }
-
-  return { ok: true, data: body };
-}
-
 export async function fetchLevelDeltas(handle: string): Promise<Result<LevelDeltasData>> {
   if (!HANDLE_RE.test(handle)) return fail("INVALID_REQUEST", "Invalid handle.");
 
-  const r = await requestJson(`/${API_VERSION}/users/${encodeURIComponent(handle)}/level-deltas`);
+  const r = await requestWithAuth(
+    `/${API_VERSION}/users/${encodeURIComponent(handle)}/level-deltas`
+  );
   if (!r.ok) return r;
 
   const data = (r.data as { data?: unknown } | null)?.data;
   if (!isLevelDeltasData(data)) return fail("BAD_RESPONSE", "Invalid data format.");
   return { ok: true, data };
-}
-
-/** { "data": {...} } 래핑이 있어도, 없어도 받아들임. */
-function unwrapData(body: unknown): unknown {
-  if (isRecord(body) && "data" in body) return body.data;
-  return body;
 }
 
 export async function fetchTagLevelDeltas(
@@ -155,7 +95,7 @@ export async function fetchTagLevelDeltas(
     return fail("INVALID_REQUEST", "Invalid tags.");
   }
 
-  const r = await requestJson(
+  const r = await requestWithAuth(
     `/${API_VERSION}/users/${encodeURIComponent(handle)}/tag-level-deltas`,
     {
       method: "POST",
@@ -173,12 +113,38 @@ export async function fetchTagLevelDeltas(
   return { ok: true, data };
 }
 
+// DOJ/정올 번호는 앞글자를 붙여야 함 (빼면 오류 없이 같은 번호의 BOJ 문제가 나옴)
+const PROBLEM_PREFIX: Record<Oj, string> = { boj: "", doj: "D", jungol: "J" };
+
+function isProblemInfo(v: unknown): v is ProblemInfo {
+  return (
+    isRecord(v) &&
+    isNum(v.problemId) &&
+    isNum(v.level) &&
+    typeof v.rated === "boolean" &&
+    Array.isArray(v.tags) &&
+    v.tags.every((t) => isRecord(t) && typeof t.key === "string")
+  );
+}
+
+/** 문제 하나의 난이도/태그/레이팅 반영 여부. 목록에서 문제마다 부르지 말 것 (solved.ac 한도) */
+export async function fetchProblemInfo(oj: Oj, problemId: number): Promise<Result<ProblemInfo>> {
+  if (!Number.isInteger(problemId) || problemId < 1 || problemId > 9_999_999) {
+    return fail("INVALID_REQUEST", "Invalid problem id.");
+  }
+  const r = await requestWithAuth(`/${API_VERSION}/problems/${PROBLEM_PREFIX[oj]}${problemId}`);
+  if (!r.ok) return r;
+  const data = unwrapData(r.data);
+  if (!isProblemInfo(data)) return fail("BAD_RESPONSE", "Invalid data format.");
+  return { ok: true, data };
+}
+
 function str(v: unknown): string | undefined {
   return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
 export async function fetchHealth(clientVersion: string): Promise<Result<HealthData>> {
-  const r = await requestJson(HEALTH_PATH, {
+  const r = await requestJson(`/${API_VERSION}/health`, {
     headers: { "X-Client-Version": clientVersion },
   });
   if (!r.ok) return r;
@@ -229,8 +195,8 @@ export async function fetchSetDeltas(
     );
   if (!validSets) return fail("INVALID_REQUEST", "Invalid sets.");
 
-  const r = await requestJson(
-    `/${SET_API_VERSION}/users/${encodeURIComponent(handle)}/set-deltas`,
+  const r = await requestWithAuth(
+    `/${API_VERSION}/users/${encodeURIComponent(handle)}/set-deltas`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },

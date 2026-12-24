@@ -1,20 +1,32 @@
 import {
   fetchHealth,
   fetchLevelDeltas,
+  fetchProblemInfo,
   fetchSetDeltas,
   fetchTagLevelDeltas,
   HANDLE_RE,
 } from "./api.js";
+import {
+  getAuthStatus,
+  login,
+  logout,
+  ROTATE_ALARM,
+  ROTATE_ALARM_PERIOD_MIN,
+  rotateIfDue,
+} from "./auth.js";
 import type {
+  AuthMessage,
   GetCachedTagDeltasMessage,
   GetHealthMessage,
   GetLevelDeltasMessage,
+  GetProblemInfoMessage,
   GetSetDeltasMessage,
   GetTagLevelDeltasMessage,
   HealthData,
   HealthStatus,
   LevelDeltasData,
   Oj,
+  ProblemInfo,
   Result,
   SetDeltasData,
   TagCache,
@@ -141,6 +153,45 @@ async function getTagLevelDeltasCached(
 
   tagInflight.set(flightKey, request);
   return request;
+}
+
+/* ---------------- 문제 정보 (절약 모드가 꺼져 있을 때) ---------------- */
+
+const PROBLEM_TTL_MS = 60 * 60 * 1000; // 난이도/태그는 천천히 변함
+const problemInflight = new Map<string, Promise<Result<ProblemInfo>>>();
+
+async function getProblemInfoCached(msg: GetProblemInfoMessage): Promise<Result<ProblemInfo>> {
+  const key = `problem:${msg.oj}:${msg.problemId}`;
+
+  const stored = await chrome.storage.session.get(key);
+  const entry = stored[key] as { savedAt: number; data: ProblemInfo } | undefined;
+  if (entry && Date.now() - entry.savedAt < PROBLEM_TTL_MS) return { ok: true, data: entry.data };
+
+  const pending = problemInflight.get(key);
+  if (pending) return pending;
+
+  const request = (async () => {
+    const result = await fetchProblemInfo(msg.oj, msg.problemId);
+    if (result.ok) {
+      await chrome.storage.session
+        .set({ [key]: { savedAt: Date.now(), data: result.data } })
+        .catch(() => undefined);
+    }
+    return result;
+  })().finally(() => problemInflight.delete(key));
+
+  problemInflight.set(key, request);
+  return request;
+}
+
+function isGetProblemInfo(m: unknown): m is GetProblemInfoMessage {
+  if (typeof m !== "object" || m === null) return false;
+  const o = m as Record<string, unknown>;
+  return (
+    o.type === "GET_PROBLEM_INFO" &&
+    (o.oj === "boj" || o.oj === "doj" || o.oj === "jungol") &&
+    Number.isInteger(o.problemId)
+  );
 }
 
 /* ---------------- Health / 버전 확인 ---------------- */
@@ -295,11 +346,47 @@ function isGetCachedTagDeltas(m: unknown): m is GetCachedTagDeltasMessage {
   );
 }
 
+/* ---------------- 로그인 (OAuth) ---------------- */
+
+function isAuthMessage(m: unknown): m is AuthMessage {
+  if (typeof m !== "object" || m === null) return false;
+  const type = (m as Record<string, unknown>).type;
+  return type === "AUTH_STATUS" || type === "AUTH_LOGIN" || type === "AUTH_LOGOUT";
+}
+
+// 알람은 브라우저를 껐다 켜면 사라질 수 있어서, background가 뜰 때마다 있는지 확인
+async function ensureRotateAlarm(): Promise<void> {
+  if (await chrome.alarms.get(ROTATE_ALARM)) return;
+  await chrome.alarms.create(ROTATE_ALARM, {
+    delayInMinutes: 1,
+    periodInMinutes: ROTATE_ALARM_PERIOD_MIN,
+  });
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === ROTATE_ALARM) void rotateIfDue();
+});
+// 리스너가 있어야 브라우저를 켤 때 background가 떠서 아래 ensureRotateAlarm이 실행됨
+chrome.runtime.onStartup.addListener(() => void rotateIfDue());
+void ensureRotateAlarm();
+
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id) return false; 
 
+  if (isAuthMessage(message)) {
+    // 로그인/로그아웃은 팝업에서만 (웹페이지에 붙은 content script는 불가)
+    if (!sender.url?.startsWith(chrome.runtime.getURL(""))) return false;
+    if (message.type === "AUTH_LOGIN") void login().then(sendResponse);
+    else if (message.type === "AUTH_LOGOUT") void logout().then(sendResponse);
+    else void getAuthStatus().then((data) => sendResponse({ ok: true, data }));
+    return true;
+  }
   if (isGetHealth(message)) {
     void getHealthCached().then(sendResponse);
+    return true;
+  }
+  if (isGetProblemInfo(message)) {
+    void getProblemInfoCached(message).then(sendResponse);
     return true;
   }
   if (isGetSetDeltas(message)) {

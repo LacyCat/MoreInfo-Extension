@@ -4,6 +4,25 @@
  */
 export const HANDLE_OVERRIDE_KEY = "handleOverride";
 
+/** 팝업의 설정. (content.ts에도 같은 키와 기본값이 있음 — 바꿀 땐 같이 바꿀 것) */
+export const SETTINGS_KEY = "settings";
+export interface Settings {
+  saver: boolean; // 절약 모드: 문제 정보 경로를 부르지 않고 페이지에서 읽은 난이도/태그만 씀
+  rainbow: boolean; // 무지개/글로우
+  animation: boolean; // 움직이는 효과 전부
+  tierChange: boolean; // 배지의 "(G1 -> P5)"
+  tagBox: boolean; // 태그별 변화 호버 박스
+  totals: boolean; // 문제집/단계 총 상승 레이팅
+}
+export const DEFAULT_SETTINGS: Settings = {
+  saver: false,
+  rainbow: true,
+  animation: true,
+  tierChange: true,
+  tagBox: true,
+  totals: true,
+};
+
 export interface LevelDeltasData {
   handle: string;
   current: { rating: number };
@@ -89,7 +108,10 @@ export interface SetDeltasData {
 
 export type ClientErrorCode =
   | "INVALID_REQUEST"
+  | "AUTH_REQUIRED"
+  | "INVALID_GRANT"
   | "USER_NOT_FOUND"
+  | "PROBLEM_NOT_FOUND"
   | "RATE_LIMITED"
   | "UPSTREAM_ERROR"
   | "INTERNAL_ERROR"
@@ -124,6 +146,25 @@ export interface GetCachedTagDeltasMessage {
   handle: string;
 }
 
+/** GET /v3/problems/{problemId} 응답 */
+export interface ProblemInfo {
+  problemId: number; // solved.ac 번호 (DOJ/정올에서 요청한 번호와 다름)
+  judgeIds: { ojId: string; problemId: string }[];
+  title: string | null;
+  level: number; // 0은 난이도 미정
+  rated: boolean; // 레이팅 반영 여부는 givesNoRating이 아니라 이 값으로 판단
+  givesNoRating: boolean;
+  noRatingReasons: string[];
+  solvedUserCount: number;
+  tags: { key: string; isMeta: boolean }[];
+}
+
+export interface GetProblemInfoMessage {
+  type: "GET_PROBLEM_INFO";
+  oj: Oj;
+  problemId: number; // 사이트에 보이는 번호
+}
+
 export interface GetHealthMessage {
   type: "GET_HEALTH";
 }
@@ -132,4 +173,15 @@ export interface GetSetDeltasMessage {
   type: "GET_SET_DELTAS";
   handle: string;
   sets: number[][]; // 각 set: 길이 31, 인덱스=난이도, 값=그 난이도 문제 수
+}
+
+/** 팝업에 보여줄 로그인 상태. 토큰은 background 밖으로 내보내지 않음 */
+export interface AuthStatus {
+  loggedIn: boolean;
+  handle: string | null;
+  error: string | null; // 마지막 로그인/갱신 실패 안내
+}
+
+export interface AuthMessage {
+  type: "AUTH_STATUS" | "AUTH_LOGIN" | "AUTH_LOGOUT";
 }

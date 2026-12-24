@@ -50,6 +50,16 @@ type SetDeltasResult =
   | { ok: true; data: SetDeltasData }
   | { ok: false; code: string; message: string };
 
+/** 문제 정보 경로 응답 중 여기서 쓰는 값 (types.ts의 ProblemInfo) */
+interface ProblemInfo {
+  level: number;
+  rated: boolean;
+  tags: { key: string }[];
+}
+type ProblemInfoResult =
+  | { ok: true; data: ProblemInfo }
+  | { ok: false; code: string; message: string };
+
 (() => {
 
   const TABLE_SELECTOR = "table#problemset";
@@ -79,8 +89,36 @@ type SetDeltasResult =
 
   // doj.kr 이면 DOJ 어댑터로 동작 (BOJ와 같은 배지/호버 박스/계산을 그대로 씀)
   const IS_DOJ = /(^|\.)doj\.kr$/.test(location.hostname);
-  // jungol.co.kr 이면 JUNGOL 어댑터로 동작 (태그 정보는 아직 쓰지 않음 → +N 배지만 표시)
+  // jungol.co.kr 이면 JUNGOL 어댑터로 동작
   const IS_JUNGOL = /(^|\.)jungol\.co\.kr$/.test(location.hostname);
+  const OJ = IS_DOJ ? "doj" : IS_JUNGOL ? "jungol" : "boj";
+
+  /* ---------------- 설정 ---------------- */
+  // types.ts의 SETTINGS_KEY / DEFAULT_SETTINGS와 같은 값 (classic script라 import 불가)
+
+  const SETTINGS_KEY = "settings";
+  const settings = {
+    saver: false,
+    rainbow: true,
+    animation: true,
+    tierChange: true,
+    tagBox: true,
+    totals: true,
+  };
+
+  async function loadSettings(): Promise<void> {
+    try {
+      const stored = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY] as
+        | Record<string, unknown>
+        | undefined;
+      for (const key of Object.keys(settings) as Array<keyof typeof settings>) {
+        const v = stored?.[key];
+        if (typeof v === "boolean") settings[key] = v;
+      }
+    } catch {
+      // 못 읽으면 기본값
+    }
+  }
 
   /* ---------------- 태그 ---------------- */
 
@@ -295,9 +333,11 @@ type SetDeltasResult =
   async function loadBojTags(
     handle: string,
     problemId: number,
-    level: number
+    level: number,
+    info: ProblemInfo | null
   ): Promise<TagDeltasResult> {
-    const tags = readTagKeys(); // 호버 시점에 읽음 (처음 로드 때 태그가 없었어도 동작)
+    // 문제 정보가 없으면 호버 시점에 페이지에서 읽음 (처음 로드 때 태그가 없었어도 동작)
+    const tags = info ? infoTagKeys(info) : readTagKeys();
     if (tags.length === 0) return { ok: false, code: "NO_TAGS", message: "no supported tags" };
     return requestTagDeltas(handle, problemId, level, tags);
   }
@@ -312,6 +352,36 @@ type SetDeltasResult =
     }
   }
 
+  let problemInfoCache: { problemId: number; value: Promise<ProblemInfo | null> } | null = null;
+
+  /**
+   * 새 문제 정보 경로로 난이도/태그/레이팅 반영 여부를 받음.
+   * 절약 모드거나 실패하면 null → 페이지에서 읽은 값으로 계산함. 문제 페이지에서만 부를 것 (목록은 한도를 빨리 씀)
+   */
+  function getProblemInfo(problemId: number): Promise<ProblemInfo | null> {
+    if (settings.saver) return Promise.resolve(null);
+    if (problemInfoCache?.problemId === problemId) return problemInfoCache.value;
+    const value = send<ProblemInfoResult>({ type: "GET_PROBLEM_INFO", oj: OJ, problemId }).then((res) => {
+      if (res && res.ok) return res.data;
+      console.debug("[BOJ Rating Preview]", "problem info failed:", res ? res.code : "no response");
+      return null;
+    });
+    problemInfoCache = { problemId, value };
+    return value;
+  }
+
+  /** 문제 정보로 계산에 쓸 난이도를 정함. 레이팅에 반영되지 않는 문제면 null */
+  function effectiveLevel(pageLevel: number | null, info: ProblemInfo | null): number | null {
+    // 페이지에 난이도가 안 보이면(사용자가 숨김) 아무것도 표시하지 않음 — +N이 난이도를 알려주므로
+    if (pageLevel === null || info === null) return pageLevel;
+    return info.rated ? info.level : null;
+  }
+
+  /** 문제 정보의 태그 중 태그별 레이팅이 있는 것만 */
+  function infoTagKeys(info: ProblemInfo): string[] {
+    return info.tags.map((t) => t.key).filter((key) => TAG_NAME_BY_KEY.has(key)).sort();
+  }
+
   async function requestTagDeltas(
     handle: string,
     problemId: number,
@@ -320,7 +390,7 @@ type SetDeltasResult =
   ): Promise<TagDeltasResult> {
     const res = await send<TagDeltasResult>({
       type: "GET_TAG_LEVEL_DELTAS",
-      oj: IS_DOJ ? "doj" : "boj",
+      oj: OJ,
       handle,
       problemId,
       level,
@@ -394,7 +464,8 @@ type SetDeltasResult =
     el.style.setProperty("-webkit-text-fill-color", "transparent");
     el.style.filter = `drop-shadow(0 0 3px ${RAINBOW_LOOP[0]}) drop-shadow(0 0 7px ${RAINBOW_LOOP[0]})`;
 
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return; // 움직임 줄이기 설정이면 정지 상태로
+    // 애니메이션을 껐거나 시스템이 움직임 줄이기 설정이면 정지 상태로
+    if (!settings.animation || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
 
     el.animate(
       [{ backgroundPosition: "0% 50%" }, { backgroundPosition: "200% 50%" }],
@@ -410,7 +481,7 @@ type SetDeltasResult =
   const reachesMaster = (p: Prediction): boolean => p.change !== null && p.change.after === "M";
 
   function makeBadge(p: Prediction, layout: BadgeLayout, forceRainbow = false): HTMLSpanElement {
-    const rainbow = forceRainbow || reachesMaster(p);
+    const rainbow = settings.rainbow && (forceRainbow || reachesMaster(p));
     const el = document.createElement("span");
     el.className = BADGE_CLASS;
     // position:relative — 호버 박스를 배지 기준으로 띄우기 위함
@@ -435,7 +506,7 @@ type SetDeltasResult =
     };
 
     label.append(`+${p.delta}`);
-    if (p.change) {
+    if (p.change && settings.tierChange) {
       label.append(" (", tierSpan(p.change.before), " -> ", tierSpan(p.change.after), ")");
       el.title = `이 문제를 풀면 예상 레이팅 +${p.delta}, 티어 ${p.change.before} -> ${p.change.after}`;
     } else {
@@ -515,10 +586,12 @@ type SetDeltasResult =
       borderTopColor: "#5381a0",
       borderRadius: "50%",
     });
-    spinner.animate(
-      [{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }],
-      { duration: 800, iterations: Infinity }
-    );
+    if (settings.animation) {
+      spinner.animate(
+        [{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }],
+        { duration: 800, iterations: Infinity }
+      );
+    }
 
     row.append(spinner, "태그별 예상 변화를 불러오는 중…");
     panel.replaceChildren(row);
@@ -657,6 +730,7 @@ type SetDeltasResult =
   }
 
   function attachTagBox(badge: HTMLElement, align: "left" | "right", source: TagBoxSource): void {
+    if (!settings.tagBox) return;
     const { box, panel } = makeBox(align);
     const floating = source.floating === true;
     if (floating) {
@@ -716,13 +790,15 @@ type SetDeltasResult =
         window.addEventListener("scroll", closeNow, true);
         window.addEventListener("resize", closeNow);
       }
-      box.animate(
-        [
-          { opacity: 0, transform: "translateY(-4px) scale(0.97)" },
-          { opacity: 1, transform: "none" },
-        ],
-        { duration: 140, easing: "ease-out" }
-      );
+      if (settings.animation) {
+        box.animate(
+          [
+            { opacity: 0, transform: "translateY(-4px) scale(0.97)" },
+            { opacity: 1, transform: "none" },
+          ],
+          { duration: 140, easing: "ease-out" }
+        );
+      }
 
       if (data) {
         renderData(panel, data);
@@ -774,6 +850,27 @@ type SetDeltasResult =
 
   /* ---------------- 페이지 적용 ---------------- */
 
+  // BOJ는 이 너비 아래에서 표를 .table-responsive(가로 스크롤 + 줄바꿈 없음)로 바꿈
+  const BOJ_NARROW = window.matchMedia("(max-width: 767px)");
+
+  /**
+   * BOJ 표의 제목 칸에 배지를 넣음. 넓으면 칸 오른쪽 끝에 띄우고, 좁으면 제목 바로 뒤에 이어 붙임
+   * (줄바꿈이 없는 칸에서 float은 칸 너비에 반영되지 않아 제목과 겹침). 창 크기가 바뀌면 다시 배치함.
+   */
+  function placeInBojCell(cell: HTMLElement, badge: HTMLElement): void {
+    const place = (): void => {
+      if (BOJ_NARROW.matches) {
+        css(badge, { cssFloat: "none", display: "inline-block" });
+        cell.append(badge);
+      } else {
+        css(badge, { cssFloat: "right", display: "" });
+        cell.prepend(badge);
+      }
+    };
+    place();
+    BOJ_NARROW.addEventListener("change", place);
+  }
+
   function applyToTable(
     table: HTMLTableElement,
     deltas: number[],
@@ -794,7 +891,7 @@ type SetDeltasResult =
       if (!p) continue;
 
       const badge = makeBadge(p, "list", lucky);
-      cell.prepend(badge);
+      placeInBojCell(cell, badge);
 
       // 목록에는 태그 정보가 없으므로, 문제 페이지에서 이미 캐시된 (난이도가 같은) 것만 표시하고, 없으면 안내 문구만 띄움
       const id = problemIdFromRow(row);
@@ -803,6 +900,7 @@ type SetDeltasResult =
       attachTagBox(badge, "right", {
         initial: hit,
         load: null,
+        floating: true, // 좁은 화면의 .table-responsive(overflow)에 잘리지 않게
         emptyMessage:
           "이 문제의 태그 정보가 아직 없어요. 문제 페이지에서 배지에 호버하면 여기에도 표시돼요.",
       });
@@ -813,14 +911,17 @@ type SetDeltasResult =
     titleEl: HTMLElement,
     deltas: number[],
     rating: number,
-    handle: string
+    handle: string,
+    problemId: number | null,
+    info: ProblemInfo | null
   ): void {
     const heading = titleEl.parentElement;
     if (!heading || heading.querySelector(`.${BADGE_CLASS}`)) return;
     if (heading.querySelector(SOLVED_LABEL_SELECTOR)) return;
 
-    const level = levelFromImg(
-      document.querySelector<HTMLImageElement>(PROBLEM_MENU_IMG_SELECTOR)
+    const level = effectiveLevel(
+      levelFromImg(document.querySelector<HTMLImageElement>(PROBLEM_MENU_IMG_SELECTOR)),
+      info
     );
     const p = predict(level, deltas, rating);
     if (!p) return;
@@ -829,14 +930,13 @@ type SetDeltasResult =
     titleEl.after(badge);
 
     // 정보를 못 읽어도 박스는 붙여서, 이유를 화면에 보여줌 (조용히 실패하지 않게)
-    const problemId = problemIdFromPage();
     let load: TagBoxSource["load"] = null;
     let emptyMessage = "태그별 변화량을 계산할 수 있는 태그가 없어요.";
     if (level === null || problemId === null) {
       console.debug("[BOJ Rating Preview]", "problem info not found", { level, problemId });
       emptyMessage = "문제 정보를 읽지 못했어요.";
     } else {
-      load = () => loadBojTags(handle, problemId, level);
+      load = () => loadBojTags(handle, problemId, level, info);
     }
     attachTagBox(badge, "left", { initial: null, load, emptyMessage });
   }
@@ -1031,7 +1131,7 @@ type SetDeltasResult =
         badge.style.opacity = "0.5";
         badge.title += " (마지막으로 들어간 뒤 푼 문제가 달라요. 단계에 들어가면 갱신돼요)";
       }
-      cell.prepend(badge);
+      placeInBojCell(cell, badge);
     }
   }
 
@@ -1304,10 +1404,13 @@ type SetDeltasResult =
   async function loadDojTags(
     handle: string,
     problemId: number,
-    level: number
+    level: number,
+    info: ProblemInfo | null
   ): Promise<TagDeltasResult> {
-    const tags = readDojTagKeys(); // 호버할 때마다 다시 읽음 (그 사이에 태그를 펼쳤을 수 있음)
-    if (tags === "hidden") return { ok: false, code: "TAGS_HIDDEN", message: "tags are collapsed" };
+    const pageTags = readDojTagKeys(); // 호버할 때마다 다시 읽음 (그 사이에 태그를 펼쳤을 수 있음)
+    // 문제 정보로 태그를 알아도, 사용자가 태그를 펼치기 전에는 보여주지 않음 (스포일러 방지)
+    if (pageTags === "hidden") return { ok: false, code: "TAGS_HIDDEN", message: "tags are collapsed" };
+    const tags = info ? infoTagKeys(info) : pageTags;
     if (tags.length === 0) return { ok: false, code: "NO_TAGS", message: "no supported tags" };
     return requestTagDeltas(handle, problemId, level, tags);
   }
@@ -1383,13 +1486,18 @@ type SetDeltasResult =
     }
   }
 
-  function applyToDojProblem(state: SpaState, handle: string, problemId: number): void {
+  function applyToDojProblem(
+    state: SpaState,
+    handle: string,
+    problemId: number,
+    info: ProblemInfo | null
+  ): void {
     const wrap = document.querySelector<HTMLElement>(DOJ_TITLE_DIFFICULTY_SELECTOR);
     const parent = wrap?.parentElement;
     if (!wrap || !parent) return;
 
     // 사용자가 "난이도 보기"를 누르기 전에는 level이 null → 아무것도 붙이지 않음 (+N이 난이도를 알려주므로)
-    const level = readDojLevel(wrap, false);
+    const level = effectiveLevel(readDojLevel(wrap, false), info);
     const p = level !== null ? predict(level, state.deltas, state.rating) : null;
     const key = p ? `${problemId}:${level}:${state.rating}` : null;
 
@@ -1405,7 +1513,7 @@ type SetDeltasResult =
     wrap.after(badge); // 난이도 오른쪽
     attachTagBox(badge, "left", {
       initial: null,
-      load: () => loadDojTags(handle, problemId, level),
+      load: () => loadDojTags(handle, problemId, level, info),
       floating: true,
       emptyMessage: "",
     });
@@ -1437,7 +1545,10 @@ type SetDeltasResult =
       if (location.pathname !== path) return; // 기다리는 사이 다른 페이지로 이동함
       applyToDojTable(state, cached);
     } else if (m && m[1] !== undefined) {
-      applyToDojProblem(state, handle, Number(m[1]));
+      const problemId = Number(m[1]);
+      const info = await getProblemInfo(problemId);
+      if (location.pathname !== path) return;
+      applyToDojProblem(state, handle, problemId, info);
     }
   }
 
@@ -1487,7 +1598,7 @@ type SetDeltasResult =
   /* ---------------- JUNGOL (jungol.co.kr) ---------------- */
   // SvelteKit SPA. 클래스에 붙는 S-xxxx 해시는 빌드마다 바뀌므로 쓰지 않고, 의미가 있는 클래스/속성만 선택자로 씀.
   // 티어 이미지는 solved.ac와 같은 "<레벨>.svg" 형태라 BOJ와 똑같이 레벨을 읽음.
-  // 태그는 아직 지원하지 않음 → 호버 박스 없이 +N 배지만 붙임.
+  // 태그는 문제 정보 경로로만 알 수 있음 → 절약 모드거나 목록이면 호버 박스 없이 +N 배지만 붙임.
 
   const JUNGOL_LIST_PATH_RE = /^\/problem\/?$/; // ?tag=... 같은 쿼리가 붙은 목록도 pathname은 같음
   const JUNGOL_PROBLEM_PATH_RE = /^\/problem\/(\d+)\/?$/;
@@ -1498,19 +1609,22 @@ type SetDeltasResult =
   const JUNGOL_SOLVED_SELECTOR = ".pl-solve.ok"; // 맞힌 문제 표시 (aria-label="정답")
   const JUNGOL_TIER_IMG_SELECTOR = ".tier-image img";
   const JUNGOL_PROBLEM_HEAD_SELECTOR = ".title-main h1 .head"; // 문제 페이지 제목줄: 티어 + 이름 + 제한
+  const JUNGOL_META_HANDLE_SELECTOR = 'meta[name="trinity-viewer-handle"]'; // 로그인한 사용자의 핸들
   const JUNGOL_MENU_HANDLE_SELECTOR = ".ident h2"; // 프로필 메뉴(열렸을 때)의 "@핸들"
   const JUNGOL_HANDLE_STORAGE_KEY = "jungolHandle";
 
   let jungolHandleCache: string | null = null;
 
   /**
-   * 프로필 메뉴(아바타 클릭)를 열었을 때만 DOM에 생기는 "@핸들"을 읽어 저장해 둠.
-   * 메뉴가 닫혀 있으면 핸들이 DOM에 없으므로, 한 번 열어 본 뒤부터는 저장된 값을 씀.
+   * <head>의 meta에서 핸들을 읽어 저장해 둠. meta가 없으면 프로필 메뉴(아바타 클릭)를 열었을 때만
+   * DOM에 생기는 "@핸들"을 읽고, 둘 다 없으면 전에 저장한 값을 씀.
    */
   function captureJungolHandle(): void {
-    const text = document.querySelector(JUNGOL_MENU_HANDLE_SELECTOR)?.textContent?.trim() ?? "";
-    const m = /^@([A-Za-z0-9_]{1,30})$/.exec(text);
-    const found = m && m[1] !== undefined ? m[1] : null;
+    const meta =
+      document.querySelector<HTMLMetaElement>(JUNGOL_META_HANDLE_SELECTOR)?.content.trim() ?? "";
+    const menu =
+      document.querySelector(JUNGOL_MENU_HANDLE_SELECTOR)?.textContent?.trim().replace(/^@/, "") ?? "";
+    const found = isHandle(meta) ? meta : isHandle(menu) ? menu : null;
     if (found === null || found === jungolHandleCache) return;
     jungolHandleCache = found;
     void chrome.storage.local.set({ [JUNGOL_HANDLE_STORAGE_KEY]: found }).catch(() => undefined);
@@ -1557,27 +1671,45 @@ type SetDeltasResult =
     }
   }
 
-  function applyToJungolProblem(state: SpaState, problemId: number): void {
+  function applyToJungolProblem(
+    state: SpaState,
+    handle: string,
+    problemId: number,
+    info: ProblemInfo | null
+  ): void {
     const head = document.querySelector<HTMLElement>(JUNGOL_PROBLEM_HEAD_SELECTOR);
     const name = head?.querySelector<HTMLElement>(".name");
     if (!head || !name) return;
 
-    const level = levelFromImg(head.querySelector<HTMLImageElement>(JUNGOL_TIER_IMG_SELECTOR));
+    const level = effectiveLevel(
+      levelFromImg(head.querySelector<HTMLImageElement>(JUNGOL_TIER_IMG_SELECTOR)),
+      info
+    );
     const p = level !== null ? predict(level, state.deltas, state.rating) : null;
     const key = p ? `${problemId}:${level}:${state.rating}` : null;
 
     const existing = head.querySelector<HTMLElement>(`.${BADGE_CLASS}`);
     if (existing && existing.getAttribute(SPA_KEY_ATTR) === key) return;
     existing?.remove();
-    if (!p || key === null) return;
+    if (!p || key === null || level === null) return;
 
     const badge = makeBadge(p, "inline");
     badge.setAttribute(SPA_KEY_ATTR, key);
     name.after(badge); // 문제 이름 오른쪽
+
+    if (!info) return;
+    const tags = infoTagKeys(info);
+    attachTagBox(badge, "left", {
+      initial: null,
+      load: tags.length > 0 ? () => requestTagDeltas(handle, problemId, level, tags) : null,
+      floating: true,
+      emptyMessage: errorText("NO_TAGS"),
+    });
   }
 
   async function scanJungol(): Promise<void> {
-    captureJungolHandle(); // 어느 페이지에서든 메뉴가 열리면 핸들을 기억함
+    sweepFloatingBoxes();
+    captureJungolHandle(); // 어느 페이지에서든 핸들이 보이면 기억함
 
     const path = location.pathname;
     const isList = JUNGOL_LIST_PATH_RE.test(path);
@@ -1591,7 +1723,7 @@ type SetDeltasResult =
 
     const handle = await resolveHandle(await getJungolHandle());
     if (!handle) {
-      console.debug("[BOJ Rating Preview]", "jungol handle not found (프로필 메뉴를 한 번 열어 주세요)");
+      console.debug("[BOJ Rating Preview]", "jungol handle not found (로그인 필요, 로그인했다면 프로필 메뉴를 한 번 열어 주세요)");
       return;
     }
 
@@ -1599,7 +1731,12 @@ type SetDeltasResult =
     if (!state || location.pathname !== path) return;
 
     if (isList) applyToJungolTable(state);
-    else if (m && m[1] !== undefined) applyToJungolProblem(state, Number(m[1]));
+    else if (m && m[1] !== undefined) {
+      const problemId = Number(m[1]);
+      const info = await getProblemInfo(problemId);
+      if (location.pathname !== path) return;
+      applyToJungolProblem(state, handle, problemId, info);
+    }
   }
 
   async function main(): Promise<void> {
@@ -1630,20 +1767,25 @@ type SetDeltasResult =
 
     // 단계 목록: 서버 요청 없이 캐시된 값만 표시
     if (isStepList) {
+      if (!settings.totals) return;
       await applyToStepList(handle);
       return;
     }
 
     // 문제집이면 제목 옆에 총 상승 레이팅도 표시 (표 처리와 별개로 병렬 요청)
-    if (table && isWorkbook) void applyWorkbookTotal(table, handle);
+    if (!settings.totals) {
+      // 총 상승 레이팅을 껐으면 요청도 하지 않음
+    } else if (table && isWorkbook) void applyWorkbookTotal(table, handle);
     // 단계 안이면 총 상승 레이팅을 표시하고 캐시에 저장 (표 처리와 별개로 병렬 요청)
     else if (table && stepDetail && stepDetail[1] !== undefined) void applyStepTotal(table, handle, stepDetail[1]);
 
-    const [res, cachedRes] = await Promise.all([
+    const problemId = titleEl ? problemIdFromPage() : null;
+    const [res, cachedRes, info] = await Promise.all([
       send<DeltasResult>({ type: "GET_LEVEL_DELTAS", handle }),
       table
         ? send<CachedTagResult>({ type: "GET_CACHED_TAG_DELTAS", handle })
         : Promise.resolve(undefined),
+      problemId !== null ? getProblemInfo(problemId) : Promise.resolve(null),
     ]);
     if (!res || !res.ok) {
       console.debug("[BOJ Rating Preview]", "level-deltas failed:", res && !res.ok ? res.code : "no response");
@@ -1654,10 +1796,12 @@ type SetDeltasResult =
     const cached: CachedTagMap = cachedRes && cachedRes.ok ? cachedRes.data : {};
 
     if (table) applyToTable(table, deltas, rating, cached, lucky);
-    if (titleEl) applyToProblemPage(titleEl, deltas, rating, handle);
+    if (titleEl) applyToProblemPage(titleEl, deltas, rating, handle, problemId, info);
   }
 
-  if (IS_DOJ) watchSpa(scanDoj);
-  else if (IS_JUNGOL) watchSpa(scanJungol);
-  else void main();
+  void loadSettings().then(() => {
+    if (IS_DOJ) watchSpa(scanDoj);
+    else if (IS_JUNGOL) watchSpa(scanJungol);
+    else void main();
+  });
 })();

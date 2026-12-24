@@ -7,14 +7,32 @@
     body { width: 260px; margin: 0; padding: 14px; box-sizing: border-box; font: 13px/1.5 sans-serif; color: #2d3748; }
     h1 { margin: 0 0 4px; font-size: 15px; }
     p { margin: 0 0 10px; }
-    input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #cbd5e0; border-radius: 6px; font: inherit; }
-    input:focus { outline: 2px solid #5381a0; outline-offset: -1px; }
+    #handle { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #cbd5e0; border-radius: 6px; font: inherit; }
+    #handle:focus { outline: 2px solid #5381a0; outline-offset: -1px; }
+    button { width: 100%; padding: 6px 8px; border: 0; border-radius: 6px; background: #5381a0; color: #fff; font: inherit; cursor: pointer; }
+    button:disabled { opacity: 0.6; cursor: default; }
+    hr { margin: 14px 0; border: 0; border-top: 1px solid #e2e8f0; }
+    .setting { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; cursor: pointer; }
+    .setting input { flex: none; margin: 3px 0 0; accent-color: #5381a0; }
+    .setting small { display: block; color: #718096; font-size: 12px; line-height: 1.4; }
     #status { min-height: 18px; margin-top: 6px; font-size: 12px; color: #718096; }
     #status.error { color: #e03131; }
     #status.ok { color: #2f9e44; }
   </style>
 </head>
 <body>
+  <h1>솔브닥 로그인</h1>
+  <p id="auth-text">확인 중…</p>
+  <button id="auth-button" type="button" disabled>솔브닥으로 로그인</button>
+  <hr />
+  <h1>설정</h1>
+  <label class="setting"><input type="checkbox" data-setting="saver" disabled /><span>절약 모드<small>문제 정보를 따로 받지 않고 페이지에서 읽은 난이도와 태그만 써요. 정올 태그는 볼 수 없어요.</small></span></label>
+  <label class="setting"><input type="checkbox" data-setting="rainbow" disabled /><span>무지개 효과</span></label>
+  <label class="setting"><input type="checkbox" data-setting="animation" disabled /><span>애니메이션</span></label>
+  <label class="setting"><input type="checkbox" data-setting="tierChange" disabled /><span>티어 변화 표시</span></label>
+  <label class="setting"><input type="checkbox" data-setting="tagBox" disabled /><span>태그별 변화 상자</span></label>
+  <label class="setting"><input type="checkbox" data-setting="totals" disabled /><span>문제집·단계 총 상승 레이팅</span></label>
+  <hr />
   <h1>작동하지 않나요?</h1>
   <p>솔브닥 아이디를 입력하여 보정하세요</p>
   <input id="handle" type="text" maxlength="30" placeholder="솔브닥 아이디" autocomplete="off" spellcheck="false" />
